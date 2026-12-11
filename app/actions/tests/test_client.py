@@ -79,6 +79,13 @@ async def test_login_failures_that_say_nothing_about_the_credentials(status, err
 
 
 @pytest.mark.asyncio
+async def test_an_api_root_httpx_cant_send_to_is_a_connection_error():
+    with pytest.raises(GestfrotaConnectionError) as error:
+        await client.login("https://gestfrota.example.test:abc/api/", "fleet1", "s3cret")
+    assert isinstance(error.value.error, httpx.InvalidURL)
+
+
+@pytest.mark.asyncio
 async def test_an_unreachable_api_is_a_connection_error():
     with respx.mock:
         respx.post(f"{ENDPOINT}Token").mock(side_effect=httpx.ConnectError("refused"))

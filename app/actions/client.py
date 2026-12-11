@@ -262,7 +262,8 @@ async def _send(method: str, url: str, *, what: str, timeout: httpx.Timeout,
             return await http.request(method, url, timeout=timeout, **kwargs)
         async with httpx.AsyncClient(timeout=timeout) as client:
             return await client.request(method, url, **kwargs)
-    except (httpx.TransportError, httpx.DecodingError) as e:
+    except (httpx.TransportError, httpx.DecodingError, httpx.InvalidURL) as e:
+        # InvalidURL: an API root httpx can't send to, so Gestfrota can't be reached at it.
         raise GestfrotaConnectionError(what=what, error=e) from e
 
 
