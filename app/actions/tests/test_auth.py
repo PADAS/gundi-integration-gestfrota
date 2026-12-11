@@ -69,6 +69,51 @@ def test_the_base_url_must_be_a_plain_https_api_root(base_url):
         handlers._get_credentials(make_integration(base_url=base_url))
 
 
+@pytest.mark.parametrize("base_url", [
+    "https://gestfrota.example.test:abc/api/", "https://gestfrota.example.test:99999/api/",
+    "https://gestfrota.example.test:0/api/", "https://:443/api/", "https://user@/api/",
+    "https://gestfrota example.test/api/",
+])
+def test_the_base_url_needs_a_valid_host_and_port(base_url):
+    with pytest.raises(IntegrationConfigurationError, match="invalid host or port"):
+        handlers._get_credentials(make_integration(base_url=base_url))
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://fleet1:s3cret@gestfrota.example.test/api/", "https://fleet1@gestfrota.example.test/api/",
+])
+def test_the_base_url_must_not_carry_credentials(base_url):
+    with pytest.raises(IntegrationConfigurationError, match="must not contain a username or password") as error:
+        handlers._get_credentials(make_integration(base_url=base_url))
+    assert "s3cret" not in error.value.message and "fleet1" not in error.value.message
+
+
+@pytest.mark.parametrize("base_url", ["https://gestfrota.example.test:8443/api/", "https://10.0.0.5/api/"])
+def test_a_base_url_with_a_port_or_an_ip_is_accepted(base_url):
+    assert handlers._get_credentials(make_integration(base_url=base_url)).endpoint == base_url
+
+
+@pytest.mark.asyncio
+async def test_a_url_httpx_refuses_at_the_request_is_reported_as_invalid_settings_too(mocker):
+    mocker.patch.object(handlers.client, "login", side_effect=handlers.GestfrotaConnectionError(
+        what="login", error=httpx.InvalidURL("Invalid port")))
+    result = await check()
+    assert result["valid_credentials"] is False and "check the connection's base URL" in result["error"]
+    assert "Invalid port" not in result["error"]  # httpx's text can repeat the URL
+
+
+@pytest.mark.asyncio
+async def test_a_bad_port_is_reported_as_invalid_settings_not_a_crash():
+    result = await check(make_integration(base_url="https://gestfrota.example.test:abc/api/"))
+    assert result["valid_credentials"] is False and "invalid host or port" in result["error"]
+
+
+def test_the_password_stays_masked_in_the_credentials():
+    credentials = handlers._get_credentials(make_integration())
+    assert "s3cret" not in repr(credentials)
+    assert credentials.password.get_secret_value() == "s3cret"
+
+
 def test_invalid_stored_credentials_name_the_fields_not_the_values():
     with pytest.raises(IntegrationConfigurationError) as error:
         handlers._get_credentials(make_integration(auth_data={"username": "fleet1", "password": ""}))

@@ -14,9 +14,10 @@ import httpx
 import pytest
 import respx
 import stamina
+from pydantic import SecretStr
 from gundi_client_v2.errors import GundiAPIError
 
-from app.actions import handlers
+from app.actions import client, handlers
 from app.actions.configurations import PullObservationsConfig
 from app.services.errors import (
     IntegrationAuthError,
@@ -47,11 +48,15 @@ class FakeGestfrota:
         self.failures = {}    # object id or "Objects" -> statuses or exceptions, one per request (the last repeats)
         self.valid_tokens = set()
         self.logins = 0
+        self.unauthorized = 0  # requests refused for their token
         self.refuse_login = False
         self.history_requests = []  # (object id, from, till)
         self.now = NOW
         self.clock = 0.0
         self.time_runs_out_after = None  # an object id: once its track is served, the run's time is up
+        self.on_request = None  # a function called with every request before it's answered
+        self.tokens_end_at = set()  # object ids: the next track request of each ends every token, as a login
+        # elsewhere may (each once)
         self.clock_jumps_to = handlers.settings.MAX_ACTION_EXECUTION_TIME - (
             handlers.STOP_STARTING_VEHICLES_BEFORE_LIMIT_SECONDS + handlers.STOP_SENDING_BEFORE_LIMIT_SECONDS) / 2
 
@@ -84,6 +89,11 @@ class FakeGestfrota:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if self.on_request is not None:
+            self.on_request(request)
+        if path == "/api/ObjectsHistory" and json.loads(request.content)["objectID"] in self.tokens_end_at:
+            self.tokens_end_at.discard(json.loads(request.content)["objectID"])
+            self.valid_tokens.clear()
         if path == "/api/Token":
             self.logins += 1
             body = json.loads(request.content)
@@ -94,6 +104,7 @@ class FakeGestfrota:
             self.valid_tokens.add(token)
             return httpx.Response(200, json={"accessToken": token})
         if request.headers.get("Authorization", "").removeprefix("Bearer ") not in self.valid_tokens:
+            self.unauthorized += 1
             return httpx.Response(401)
         if path == "/api/Objects":
             return self._answer_failure("Objects") or httpx.Response(200, json=self.vehicles)
@@ -246,7 +257,8 @@ async def test_first_run_sends_a_point_as_v1_shaped_it(api, state, sent, warning
     assert api.history_requests == [(7, NOW_MS - 4 * DAY, NOW_MS)]
     assert state.vehicle(integration, 7) == {"cursor": NOW_MS - 10 * MINUTE}
     assert result == {"vehicles": 1, "observations_sent": 1, "observations_rejected": 0,
-                      "dropped": {"zero_position": 0, "out_of_range": 0, "at_or_before_cursor": 0, "duplicate": 0},
+                      "dropped": {"zero_position": 0, "out_of_range": 0, "at_or_before_cursor": 0, "duplicate": 0,
+                                  "in_the_future": 0},
                       "unreadable_track_items": 0, "vehicles_skipped": 0, "vehicles_left_for_next_run": 0,
                       "vehicle_records_unreadable": 0}
     assert titles(warnings) == []
@@ -327,13 +339,84 @@ async def test_a_vehicle_silent_for_long_is_read_back_no_further_than_the_lookba
 
 
 @pytest.mark.asyncio
-async def test_a_point_dated_in_the_future_does_not_push_the_cursor_past_now(api, state, sent, warnings,
-                                                                           integration):
+async def test_a_cursor_saved_in_the_future_is_ignored_and_the_lookback_read(api, state, sent, warnings,
+                                                                            integration):
     api.add_vehicle(1)
-    api.add_point(1, NOW_MS + DAY)  # a clock gone wrong on the tracker
-    api.raw[1] = [{"point": f"{NOW_MS + DAY} -25.9 32.6"}]
+    api.add_point(1, NOW_MS - DAY)
+    await state.set_state(str(integration.id), "pull_observations", {"cursor": NOW_MS + 365 * DAY},
+                          source_id="vehicle:1")
     await pull(integration)
-    assert state.vehicle(integration, 1)["cursor"] == NOW_MS
+    assert api.history_requests == [(1, NOW_MS - 4 * DAY, NOW_MS)]
+    assert sent_times(sent) == [iso(NOW_MS - DAY)]
+    assert state.vehicle(integration, 1)["cursor"] == NOW_MS - DAY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", [["not", "an", "object"], "text", 42, None])
+async def test_saved_state_that_is_not_an_object_is_treated_as_empty(api, state, sent, warnings, integration,
+                                                                     damaged):
+    api.add_vehicle(1)
+    await pull(integration)  # saves the token
+    integration_id = str(integration.id)
+    tokens = [k for k in state.values if k[1] == handlers.TOKEN_ACTION_ID]
+    assert tokens
+    for key in tokens + [(integration_id, "pull_observations", "vehicle:1"),
+                         (integration_id, "pull_observations", handlers.RESUME_SOURCE_ID)]:
+        state.values[key] = damaged
+    api.add_point(1, NOW_MS - MINUTE)
+
+    result = await pull(integration)
+
+    assert sent_times(sent) == [iso(NOW_MS - MINUTE)]
+    assert result["vehicles_skipped"] == 0
+    assert state.vehicle(integration, 1)["cursor"] == NOW_MS - MINUTE
+
+
+@pytest.mark.asyncio
+async def test_a_point_dated_in_the_future_waits_for_its_time_and_is_sent_once(api, state, sent, warnings,
+                                                                             integration):
+    api.add_vehicle(1)
+    # A tracker's clock a day fast, served whatever the window asked for.
+    api.raw[1] = [{"point": f"{NOW_MS + DAY} -25.9 32.6"}]
+
+    result = await pull(integration)
+    assert observations(sent) == []
+    assert result["dropped"]["in_the_future"] == 1
+    assert "cursor" not in state.vehicle(integration, 1)
+
+    api.now += 24 * 3600 + 600  # its time has come
+    await pull(integration)
+    api.now += 600
+    await pull(integration)
+    assert sent_times(sent) == [iso(NOW_MS + DAY)]  # once, not every run
+    assert state.vehicle(integration, 1)["cursor"] == NOW_MS + DAY
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_just_past_now_is_kept_as_clocks_may_differ(api, state, sent, warnings, integration,
+                                                                    caplog):
+    api.add_vehicle(1)
+    await state.set_state(str(integration.id), "pull_observations", {"cursor": NOW_MS + 10 * MINUTE},
+                          source_id="vehicle:1")
+    await pull(integration)
+    assert api.history_requests == [(1, NOW_MS, NOW_MS)]  # read from now: nothing sent again
+    assert state.vehicle(integration, 1) == {"cursor": NOW_MS + 10 * MINUTE}
+    assert "Ignored vehicle" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_cursor_is_cleared_so_it_is_logged_once(api, state, sent, warnings, integration, caplog):
+    api.add_vehicle(1)  # parked: nothing to send, so no cursor is saved over the damaged one
+    await state.set_state(str(integration.id), "pull_observations", {"cursor": NOW_MS + 365 * DAY},
+                          source_id="vehicle:1")
+    await pull(integration)
+    assert "Ignored vehicle" in caplog.text
+    assert "cursor" not in state.vehicle(integration, 1)
+
+    caplog.clear()
+    api.now += 600
+    await pull(integration)
+    assert "Ignored vehicle" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -372,7 +455,8 @@ async def test_unusable_positions_and_repeats_are_counted_not_sent(api, state, s
     result = await pull(integration)
 
     assert sent_times(sent) == [iso(t + 3), iso(t + 4)]
-    assert result["dropped"] == {"zero_position": 1, "out_of_range": 2, "at_or_before_cursor": 0, "duplicate": 1}
+    assert result["dropped"] == {"zero_position": 1, "out_of_range": 2, "at_or_before_cursor": 0, "duplicate": 1,
+                                 "in_the_future": 0}
     assert titles(warnings) == []
 
 
@@ -1031,5 +1115,521 @@ async def test_the_token_cache_key_leaves_the_password_out(api, state, sent, war
     api.add_vehicle(1)
     await pull(integration)
     keys = [key[2] for key in state.values if key[1] == handlers.TOKEN_ACTION_ID]
-    other_password = handlers._Session("x", handlers.Credentials(ENDPOINT, "fleet1", "different"))
+    other_password = handlers._Session("x", handlers.Credentials(ENDPOINT, "fleet1", SecretStr("different")))
     assert keys == [other_password.cache_key]
+
+
+# Third review (2026-12-11)
+
+@pytest.mark.asyncio
+async def test_the_vehicle_list_refused_with_401_after_a_fresh_login_is_an_access_error(api, state, sent,
+                                                                                      warnings, integration):
+    api.add_vehicle(1)
+    api.fail("Objects", 401)
+    with pytest.raises(IntegrationAuthError, match=r"may not list its vehicles \(HTTP 401\)"):
+        await pull(integration)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token", [123, ["tok-1"], "  ", None])
+async def test_a_saved_token_that_isnt_text_is_not_sent(api, state, sent, warnings, integration, token):
+    api.add_vehicle(1)
+    await pull(integration)
+    for key in [k for k in state.values if k[1] == handlers.TOKEN_ACTION_ID]:
+        state.values[key] = {"token": token, "issued_at": NOW}
+    api.now += 600
+
+    await pull(integration)
+
+    assert api.unauthorized == 0  # logged in rather than sending it
+    assert api.logins == 2
+
+
+@pytest.mark.asyncio
+async def test_a_token_that_cant_be_saved_does_not_fail_the_run(api, state, sent, warnings, integration):
+    api.add_vehicle(1)
+    api.add_point(1, NOW_MS - MINUTE)
+    set_state = state.set_state
+
+    async def failing_for_tokens(integration_id, action_id, value, source_id="no-source"):
+        if action_id == handlers.TOKEN_ACTION_ID:
+            raise ConnectionError("Redis is unavailable")
+        await set_state(integration_id, action_id, value, source_id=source_id)
+
+    state.set_state = failing_for_tokens
+    result = await pull(integration)
+    assert result["observations_sent"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_split_send_failing_after_gundi_took_its_first_half_keeps_that_half(api, state, sent, warnings,
+                                                                                   integration, mocker):
+    one_batch(mocker, size=4)
+    api.add_vehicle(1)
+    stamps = [NOW_MS - m * MINUTE for m in (4, 3, 2, 1)]
+    for stamp in stamps:
+        api.add_point(1, stamp)
+    # The batch is rejected and split; Gundi takes the first half, then fails on the second.
+    sent.side_effect = [gundi_error(422), {}, gundi_error(503)]
+
+    with pytest.raises(Exception):
+        await pull(integration)
+    assert state.vehicle(integration, 1)["cursor"] == stamps[1]
+
+    sent.side_effect = None
+    sent.reset_mock()
+    api.now += 600
+    await pull(integration)
+    assert sent_times(sent) == [iso(stamps[2]), iso(stamps[3])]  # only the half Gundi didn't take
+
+
+@pytest.mark.asyncio
+async def test_a_batch_held_while_its_cancelled_worker_unwinds_is_still_recorded(api, state, sent, warnings,
+                                                                                integration, mocker):
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.add_point(1, NOW_MS - MINUTE)
+    api.fail(2, 429)  # ends the run while vehicle 1's batch is with Gundi
+    release = asyncio.Event()
+
+    async def gundi(observations, **kwargs):
+        await release.wait()
+        raise gundi_error(422)  # vehicle 1's lone point: the batch is held
+
+    pull_vehicle = handlers._ObservationsPuller.pull_vehicle
+
+    async def unwinding_slowly(self, vehicle):
+        try:
+            await pull_vehicle(self, vehicle)
+        except asyncio.CancelledError:
+            # The batch ends while its cancelled worker is still unwinding, before run() looks for it.
+            release.set()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            raise
+
+    sent.side_effect = gundi
+    mocker.patch.object(handlers._ObservationsPuller, "pull_vehicle", unwinding_slowly)
+    with pytest.raises(IntegrationRateLimitError):
+        await pull(integration)
+
+    saved = state.vehicle(integration, 1)
+    assert saved["held_since"] == NOW and saved["failures"] == 1
+
+
+# Fourth review (2026-12-11)
+
+@pytest.mark.asyncio
+async def test_a_failing_redis_write_for_one_vehicle_does_not_end_the_run(api, state, sent, warnings,
+                                                                        integration):
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.add_point(1, NOW_MS - MINUTE)
+    api.add_point(2, NOW_MS - MINUTE)
+    # Vehicle 1 failed last run, so this run clears its failure count; then its writes fail.
+    await state.set_state(str(integration.id), "pull_observations", {"failures": 1, "failing_since": NOW - 600},
+                          source_id="vehicle:1")
+    set_state = state.set_state
+
+    async def failing_for_vehicle_1(integration_id, action_id, value, source_id="no-source"):
+        if source_id == "vehicle:1":
+            raise ConnectionError("Redis is unavailable")
+        await set_state(integration_id, action_id, value, source_id=source_id)
+
+    state.set_state = failing_for_vehicle_1
+    result = await pull(integration)
+
+    assert result["observations_sent"] == 2 and result["vehicles_skipped"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_held_batch_whose_cursor_cant_be_saved_fails_only_its_vehicle(api, state, sent, warnings,
+                                                                            integration, mocker):
+    mocker.patch.object(handlers, "GUNDI_SPLIT_REQUESTS_PER_RUN", 0)
+    mocker.patch.object(handlers, "VEHICLE_CONCURRENCY", 1)
+    one_batch(mocker)
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    for minute in (4, 3, 2, 1):
+        api.add_point(1, NOW_MS - minute * MINUTE)
+    api.add_point(2, NOW_MS - MINUTE)
+    calls = []
+
+    async def gundi(observations, **kwargs):
+        calls.append(len(observations))
+        if len(calls) == 2:  # vehicle 1's second request: held, after Gundi took the first
+            raise gundi_error(422)
+        return {}
+
+    sent.side_effect = gundi
+    set_state = state.set_state
+
+    async def failing_for_vehicle_1(integration_id, action_id, value, source_id="no-source"):
+        if source_id == "vehicle:1":
+            raise ConnectionError("Redis is unavailable")
+        await set_state(integration_id, action_id, value, source_id=source_id)
+
+    state.set_state = failing_for_vehicle_1
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 1
+    assert sent_times(sent, source="356000000000002") == [iso(NOW_MS - MINUTE)]
+
+
+def test_an_api_root_httpx_cant_send_to_is_a_settings_error_and_not_retried():
+    error = handlers.GestfrotaConnectionError(what="login", error=httpx.InvalidURL("Invalid port"))
+    assert not handlers._is_retryable(error)
+    assert isinstance(handlers._as_integration_error(error), handlers.IntegrationConfigurationError)
+    assert handlers._is_retryable(handlers.GestfrotaConnectionError(what="login", error=httpx.ConnectError("x")))
+
+
+@pytest.mark.asyncio
+async def test_another_failure_of_a_batch_sent_as_the_run_ends_is_logged(api, state, sent, warnings, integration,
+                                                                         mocker, caplog):
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.add_point(1, NOW_MS - MINUTE)
+    api.fail(2, 429)  # ends the run while vehicle 1's batch is with Gundi
+    release = asyncio.Event()
+
+    async def gundi(observations, **kwargs):
+        await release.wait()
+        raise gundi_error(503)  # Gundi failing too: not the run's error, but not to be lost
+
+    pull_vehicle = handlers._ObservationsPuller.pull_vehicle
+
+    async def unwinding_slowly(self, vehicle):
+        try:
+            await pull_vehicle(self, vehicle)
+        except asyncio.CancelledError:
+            release.set()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            raise
+
+    sent.side_effect = gundi
+    mocker.patch.object(handlers._ObservationsPuller, "pull_vehicle", unwinding_slowly)
+    with pytest.raises(IntegrationRateLimitError):
+        await pull(integration)
+
+    assert "Sending vehicle Vehicle 1's observations failed as the run was ending" in caplog.text
+
+
+# Fifth review (2026-12-11)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_vehicle_read_but_cut_off_by_time_is_no_longer_counted_as_failing_unless_a_batch_is_held(
+        api, state, sent, warnings, integration, mocker, held):
+    one_batch(mocker)
+    api.add_vehicle(1)
+    for minute in (4, 3, 2, 1):
+        api.add_point(1, NOW_MS - minute * MINUTE)
+    saved_before = {"failures": 3, "failing_since": NOW - 3600, "last_error": "HTTP 500"}
+    if held:
+        saved_before["held_since"] = NOW - 600
+    await state.set_state(str(integration.id), "pull_observations", saved_before, source_id="vehicle:1")
+
+    async def gundi(observations, **kwargs):
+        api.clock = handlers.settings.MAX_ACTION_EXECUTION_TIME - handlers.STOP_SENDING_BEFORE_LIMIT_SECONDS + 1
+        return {}
+
+    sent.side_effect = gundi
+    result = await pull(integration)
+
+    assert result["vehicles_left_for_next_run"] == 1
+    saved = state.vehicle(integration, 1)
+    if held:
+        # Gundi hasn't answered for the held batch again: its failures still count towards the daily report.
+        assert saved["failures"] == 3 and saved["held_since"] == NOW - 600
+    else:
+        assert "failures" not in saved and "failing_since" not in saved and "last_error" not in saved
+
+# The access token and HTTP 401 (cdip-integrations/gestfrota/design-token-and-401.md, scenarios A-I)
+# Scenario A, a kept token that expired between runs, is test_an_expired_token_is_replaced_within_the_run.
+
+def last_error(state, integration, object_id):
+    return state.vehicle(integration, object_id).get("last_error", "")
+
+
+@pytest.mark.asyncio
+async def test_b_a_token_ended_mid_run_costs_one_login_however_many_requests_notice(api, state, sent, warnings,
+                                                                                   integration):
+    for object_id in (1, 2, 3, 4):
+        api.add_vehicle(object_id)
+        api.add_point(object_id, NOW_MS - MINUTE)
+    api.tokens_end_at = {2}  # a login elsewhere (the portal's connection test, v1 during cutover)
+
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 0 and result["observations_sent"] == 4
+    assert api.logins == 2
+
+
+@pytest.mark.asyncio
+async def test_b_requests_that_hit_the_dead_token_while_it_is_renewed_share_the_one_login(api, state, sent,
+                                                                                        warnings, integration,
+                                                                                        mocker):
+    for object_id in (1, 2, 3, 4):
+        api.add_vehicle(object_id)
+        api.add_point(object_id, NOW_MS - MINUTE)
+    await pull(integration)  # keeps a token, which the next run's vehicle list still uses
+    for object_id in (1, 2, 3, 4):
+        api.add_point(object_id, NOW_MS + 5 * MINUTE)
+    api.now += 600
+    login = client.login
+    refused_before_login = []
+
+    async def slow_login(*args, **kwargs):
+        # The other workers send their requests, with the dead token, while this login is on its way.
+        for _ in range(50):
+            await asyncio.sleep(0)
+        refused_before_login.append(api.unauthorized)
+        return await login(*args, **kwargs)
+
+    mocker.patch.object(handlers.client, "login", slow_login)
+    sent.reset_mock()
+    killed = []
+
+    def ends_at_first_track(request):
+        # A login elsewhere ends the token after the vehicle list: every vehicle's first request gets 401.
+        if request.url.path == "/api/ObjectsHistory" and not killed:
+            killed.append(True)
+            api.valid_tokens.clear()
+
+    api.on_request = ends_at_first_track
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 0 and result["observations_sent"] == 4
+    assert refused_before_login and refused_before_login[0] >= 2  # several requests hit the dead token
+    assert api.logins == 2  # yet one login for all of them
+
+
+@pytest.mark.asyncio
+async def test_c_a_token_ended_twice_in_a_run_is_renewed_twice(api, state, sent, warnings, integration, mocker):
+    mocker.patch.object(handlers, "VEHICLE_CONCURRENCY", 1)
+    for object_id in (1, 2, 3, 4):
+        api.add_vehicle(object_id)
+        api.add_point(object_id, NOW_MS - MINUTE)
+    api.tokens_end_at = {2, 4}
+
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 0 and result["observations_sent"] == 4
+    assert api.logins == 3
+
+
+@pytest.mark.asyncio
+async def test_d_a_401_for_one_vehicle_while_a_later_request_succeeds_costs_no_login(api, state, sent, warnings,
+                                                                                    integration, mocker):
+    for object_id in (1, 2, 3, 4, 5):
+        api.add_vehicle(object_id)
+        api.add_point(object_id, NOW_MS - MINUTE)
+    api.fail(2, 401)
+    get_track = client.get_track
+
+    async def answered_late(endpoint, token, object_id, *args, **kwargs):
+        if object_id == 2:  # sent before vehicles 3 to 5, answered after them
+            for _ in range(2000):
+                if {3, 4, 5} <= {request[0] for request in api.history_requests}:
+                    break
+                await asyncio.sleep(0)
+        return await get_track(endpoint, token, object_id, *args, **kwargs)
+
+    mocker.patch.object(handlers.client, "get_track", answered_late)
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 1 and result["observations_sent"] == 4
+    assert api.logins == 1
+    assert "although the access token works" in last_error(state, integration, 2)
+
+
+@pytest.mark.asyncio
+async def test_d_a_401_with_nothing_to_prove_the_token_renews_once_then_fails_the_vehicle(api, state, sent,
+                                                                                         warnings, integration,
+                                                                                         mocker):
+    mocker.patch.object(handlers, "VEHICLE_CONCURRENCY", 1)
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.add_point(1, NOW_MS - MINUTE)
+    api.fail(2, 401)
+
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 1 and result["observations_sent"] == 1
+    assert api.logins == 2
+    assert "even with a new access token" in last_error(state, integration, 2)
+    # A failure for this run, reported as such: never as Gestfrota refusing access.
+    assert any(t.startswith("Could not read 1 vehicle this run") for t in titles(warnings))
+    assert not any("can't be pulled" in t for t in titles(warnings))
+
+
+@pytest.mark.asyncio
+async def test_e_many_vehicles_with_401_spend_at_most_the_wasted_logins(api, state, sent, warnings, integration,
+                                                                       mocker):
+    mocker.patch.object(handlers, "VEHICLE_CONCURRENCY", 1)
+    for object_id in range(1, 7):
+        api.add_vehicle(object_id)
+        api.fail(object_id, 401)
+    api.add_vehicle(7)
+    api.add_point(7, NOW_MS - MINUTE)
+
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 6 and result["observations_sent"] == 1
+    assert api.logins == 1 + handlers.WASTED_RENEWALS_PER_RUN
+    assert "no new login was tried" in last_error(state, integration, 4)
+
+
+@pytest.mark.asyncio
+async def test_f_every_vehicle_with_401_fails_the_run_as_api_access(api, state, sent, warnings, integration):
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.fail(1, 401)
+    api.fail(2, 401)
+    with pytest.raises(IntegrationAuthError, match="HTTP 401 for every vehicle this run reached .* accepts the login"):
+        await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_g_a_login_refused_when_renewing_fails_the_run_as_credentials(api, state, sent, warnings,
+                                                                           integration):
+    api.add_vehicle(1)
+    await pull(integration)  # keeps a token
+    api.expire_tokens()
+    api.refuse_login = True  # the password was changed
+    api.now += 600
+    with pytest.raises(IntegrationAuthError, match="Gestfrota refused the login"):
+        await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_h_a_token_ended_after_the_wasted_logins_are_spent_recovers_next_run(api, state, sent, warnings,
+                                                                                  integration, mocker):
+    mocker.patch.object(handlers, "VEHICLE_CONCURRENCY", 1)
+    for object_id in (1, 2, 3):
+        api.add_vehicle(object_id)
+        api.fail(object_id, 401)
+    api.add_vehicle(4)
+    api.add_point(4, NOW_MS - MINUTE)
+    api.tokens_end_at = {4}
+
+    # Every vehicle got 401, three of them with a token from a login just accepted: the account's API access.
+    with pytest.raises(IntegrationAuthError, match="HTTP 401 for every vehicle this run reached"):
+        await pull(integration)
+    assert "no new login was tried" in last_error(state, integration, 4)
+    assert "cursor" not in state.vehicle(integration, 4)  # nothing lost: read again next run
+
+    api.now += 600
+    await pull(integration)
+    assert sent_times(sent, source="356000000000004") == [iso(NOW_MS - MINUTE)]
+
+
+@pytest.mark.asyncio
+async def test_i_v1_and_v2_ending_each_others_tokens_cost_one_login_a_run(api, state, sent, warnings, integration):
+    api.add_vehicle(1)
+    api.add_point(1, NOW_MS - MINUTE)
+    for run in range(3):
+        api.expire_tokens()  # v1 logged in since the last run
+        await pull(integration)
+        api.now += 600
+    assert api.logins == 3
+    assert len(observations(sent)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_401_on_the_repeat_after_a_login_elsewhere_is_not_called_an_access_problem(api, state, sent,
+                                                                                         warnings, integration):
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.add_point(2, NOW_MS - MINUTE)
+    api.fail(1, 401)
+
+    result = await pull(integration)
+
+    assert result["vehicles_skipped"] == 1
+    assert state.vehicle(integration, 1)["failures"] == 1
+    assert not any("can't be pulled" in t for t in titles(warnings))  # not in the daily "refused" report
+
+
+@pytest.mark.asyncio
+async def test_a_split_send_cancelled_by_the_runners_limit_keeps_what_gundi_took(api, state, sent, warnings,
+                                                                                integration, mocker):
+    one_batch(mocker)
+    api.add_vehicle(1)
+    stamps = [NOW_MS - m * MINUTE for m in (4, 3, 2, 1)]
+    for stamp in stamps:
+        api.add_point(1, stamp)
+    calls = []
+
+    async def gundi(observations, **kwargs):
+        calls.append(len(observations))
+        if len(calls) == 2:
+            await asyncio.Event().wait()  # Gundi takes the first request, then hangs until the limit
+        return {}
+
+    sent.side_effect = gundi
+    run = asyncio.ensure_future(pull(integration))
+    for _ in range(2000):
+        if len(calls) == 2:
+            break
+        await asyncio.sleep(0)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    assert state.vehicle(integration, 1)["cursor"] == stamps[1]
+
+
+# Sixth review (2026-12-11)
+
+@pytest.mark.asyncio
+async def test_f_a_large_account_with_401_on_every_track_fails_as_api_access(api, state, sent, warnings,
+                                                                            integration):
+    # More vehicles than the wasted logins cover: the later ones' 401s are unconfirmed, but the run's verdict
+    # still rests on those that came with a token from an accepted login.
+    for object_id in range(1, 21):
+        api.add_vehicle(object_id)
+        api.fail(object_id, 401)
+    with pytest.raises(IntegrationAuthError, match=r"HTTP 401 for every vehicle this run reached \(20 of 20\)"):
+        await pull(integration)
+    assert api.logins == 1 + handlers.WASTED_RENEWALS_PER_RUN
+
+
+@pytest.mark.asyncio
+async def test_a_retry_is_compared_by_the_attempt_that_got_the_401_not_the_first(state, mocker):
+    session = handlers._Session("integration", handlers.Credentials(ENDPOINT, "fleet1", SecretStr("s3cret")))
+    session._token = "old"
+    mocker.patch.object(handlers.client, "login", AsyncMock(return_value="new"))
+    attempts = []
+
+    async def other_vehicle(endpoint, token, **kwargs):
+        return "read"
+
+    async def vehicle_a(endpoint, token, **kwargs):
+        attempts.append(token)
+        if len(attempts) == 1:
+            # Gestfrota fails it; meanwhile another vehicle's request succeeds with the same token...
+            assert await session.call(other_vehicle) == "read"
+            raise handlers.GestfrotaRequestRejected(what="track", status_code=503)
+        if token == "old":
+            # ...and then the token stops working: the retry gets 401.
+            raise handlers.GestfrotaTokenExpired(what="track", status_code=401)
+        return "track"
+
+    assert await session.call(vehicle_a) == "track"  # renewed, not taken as "the token works"
+    assert attempts == ["old", "old", "new"]
+    handlers.client.login.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_kept_token_with_spaces_around_it_is_sent_trimmed(api, state, sent, warnings, integration):
+    api.add_vehicle(1)
+    await pull(integration)
+    for key in [k for k in state.values if k[1] == handlers.TOKEN_ACTION_ID]:
+        state.values[key] = {"token": " tok-1\n", "issued_at": NOW}
+    api.now += 600
+
+    await pull(integration)
+
+    assert api.logins == 1 and api.unauthorized == 0

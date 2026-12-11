@@ -5,6 +5,7 @@ Built to cdip-integrations/gestfrota/plan.md and gestfrota_v2_migration.feature 
 import asyncio
 import functools
 import hashlib
+import itertools
 import logging
 import time
 from collections import deque
@@ -70,6 +71,9 @@ TOKEN_ACTION_ID = "gestfrota_session"
 # A kept token older than this is not used. The template's state manager can't give it a TTL, so the
 # entry itself stays in Redis until the next login for the same credentials overwrites it.
 TOKEN_MAX_AGE_SECONDS = 24 * 3600
+# New logins a run may make that didn't help: the request repeated with the new token got HTTP 401 too, and no
+# request proved the new token works. Logins that replace a token that really stopped working don't count.
+WASTED_RENEWALS_PER_RUN = 3
 
 # Retries within a run, for failures that may pass: Gestfrota unreachable, throttling, server errors.
 RETRY_ATTEMPTS = 3
@@ -129,13 +133,23 @@ GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
 GUNDI_SPLIT_REQUESTS_PER_RUN = 50
 SKIP_HELD_BATCH_AFTER_SECONDS = 24 * 3600
 
-# Why a point is not sent, as counted in the run's result.
-ZERO_POSITION, OUT_OF_RANGE, AT_OR_BEFORE_CURSOR, DUPLICATE = (
-    "zero_position", "out_of_range", "at_or_before_cursor", "duplicate")
+# Why a point is not sent, as counted in the run's result. A point dated after the end of the window read
+# (a tracker's clock running fast) waits: it is sent by the first run whose window reaches its time. Sent
+# now, it would stay after the cursor, which never passes the window's end, and be sent again every run.
+ZERO_POSITION, OUT_OF_RANGE, AT_OR_BEFORE_CURSOR, DUPLICATE, IN_THE_FUTURE = (
+    "zero_position", "out_of_range", "at_or_before_cursor", "duplicate", "in_the_future")
+# How far past now a saved cursor may be and still be used (capped at now): only a cursor further out is
+# damaged. A cursor is never saved past the window's end, but runners' clocks may differ a little.
+CURSOR_CLOCK_TOLERANCE_MS = 3600 * 1000
 # Why a vehicle can't be pulled, in the daily report.
 NO_IMEI, REFUSED, KEEPS_FAILING = "no_imei", "refused", "keeps_failing"
 # Where a vehicle's failure came from, to name the cause when every vehicle a run reached failed.
 FROM_GESTFROTA, REFUSED_BY_GESTFROTA, REJECTED_BY_GUNDI = "gestfrota", "refused", "gundi"
+# A 401 the token doesn't explain (see _Session.call): a failure for this run, never a refusal, as Gestfrota's
+# meaning of it is undocumented (cdip-integrations/gestfrota/design-token-and-401.md).
+UNAUTHORIZED = "unauthorized"
+# A 401 no new login was tried for (the wasted renewals spent): the token may simply have stopped working.
+UNAUTHORIZED_UNCONFIRMED = "unauthorized_unconfirmed"
 
 
 def _clock() -> float:
@@ -170,7 +184,7 @@ def _deadlines(started_at: float) -> Tuple[float, float]:
 class Credentials(NamedTuple):
     endpoint: str
     username: str
-    password: str
+    password: pydantic.SecretStr  # unwrapped only for the login call, so a repr or traceback shows it masked
 
 
 def _endpoint(integration: Integration) -> str:
@@ -189,6 +203,20 @@ def _endpoint(integration: Integration) -> str:
         raise IntegrationConfigurationError(
             "The Gestfrota API URL must be the API root, without a ?query or #fragment: check the "
             "connection's base URL.")
+    try:
+        port_ok = parsed.port is None or parsed.port > 0  # parsed.port raises on a port that isn't a number
+        httpx.URL(endpoint)
+    except (ValueError, httpx.InvalidURL):
+        port_ok = False
+    if not port_ok or not parsed.hostname or any(char.isspace() for char in parsed.hostname):
+        # Otherwise httpx refuses it at the first request, as an error no connection test would explain.
+        raise IntegrationConfigurationError(
+            "The Gestfrota API URL has an invalid host or port: check the connection's base URL.")
+    if parsed.username or parsed.password:
+        # It would be shown wherever the URL is (the portal, logs); the credentials go in Authentication.
+        raise IntegrationConfigurationError(
+            "The Gestfrota API URL must not contain a username or password: set those in the connection's "
+            "Authentication settings.")
     return endpoint
 
 
@@ -209,12 +237,15 @@ def _get_credentials(integration: Integration, auth_config: Optional[Authenticat
                 f"The connection's Authentication settings are invalid ({', '.join(fields)}): "
                 "correct them in its Authentication settings.") from None
     return Credentials(endpoint=_endpoint(integration), username=auth_config.username,
-                       password=auth_config.password.get_secret_value())
+                       password=auth_config.password)
 
 
 def _as_integration_error(error: GestfrotaError) -> IntegrationError:
     """The template's error type for a Gestfrota client error, so the portal shows the right category."""
     status_code = getattr(error, "status_code", None)
+    if _is_bad_url(error):
+        return IntegrationConfigurationError(
+            "The Gestfrota API URL can't be used: check the connection's base URL.")
     if isinstance(error, GestfrotaAuthError):
         return IntegrationAuthError(str(error), status_code=status_code)
     if isinstance(error, GestfrotaRateLimited):
@@ -234,10 +265,12 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
     try:
-        await client.login(credentials.endpoint, credentials.username, credentials.password)
+        await client.login(credentials.endpoint, credentials.username, credentials.password.get_secret_value())
     except GestfrotaAuthError as e:
         return {"valid_credentials": False, "error": str(e)}
     except GestfrotaError as e:
+        if _is_bad_url(e):
+            return {"valid_credentials": False, "error": _as_integration_error(e).message}
         # Gestfrota could not say either way (unreachable, rate limited, a server error): report the
         # failure rather than call the credentials invalid.
         raise _as_integration_error(e) from e
@@ -246,7 +279,13 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
 
 # Pull observations
 
+def _is_bad_url(error: Exception) -> bool:
+    return isinstance(error, GestfrotaConnectionError) and isinstance(error.error, httpx.InvalidURL)
+
+
 def _is_retryable(error: Exception) -> bool:
+    if _is_bad_url(error):
+        return False  # it would fail the same way every time
     if isinstance(error, (GestfrotaConnectionError, GestfrotaRateLimited)):
         return True
     return type(error) is GestfrotaRequestRejected and error.status_code >= 500
@@ -286,8 +325,25 @@ class _BatchRejected(Exception):
         super().__init__(f"Gundi rejected the vehicle's observations: {error}")
 
 
+class _Unauthorized(GestfrotaError):
+    """HTTP 401 for one request that the token doesn't explain (see _Session.call): that request fails."""
+
+    def __init__(self, what: str, reason: str, login_works: bool = True):
+        self.what = what
+        self.status_code = 401
+        # False when no new login was tried for it: then the token may simply have stopped working.
+        self.login_works = login_works
+        super().__init__(f"Gestfrota answered HTTP 401 to the {what} request {reason}")
+
+
 class _Session:
-    """Gestfrota calls with an access token: kept between runs, renewed once when Gestfrota refuses it."""
+    """Gestfrota calls with an access token: kept between runs, renewed when it stops working.
+
+    A single 401 can't say whether the token has stopped working or Gestfrota refuses that one request, and
+    Gestfrota doesn't document which it means. So a 401 is judged by what the run's other requests show:
+    every request takes the next number of a sequence when sent, and each token's highest-numbered request
+    that succeeded is kept. See call() and cdip-integrations/gestfrota/design-token-and-401.md.
+    """
 
     def __init__(self, integration_id: str, credentials: Credentials, http: Optional[httpx.AsyncClient] = None):
         self.integration_id = integration_id
@@ -300,6 +356,10 @@ class _Session:
         identity = "|".join([credentials.endpoint, credentials.username])
         self.cache_key = hashlib.sha256(identity.encode()).hexdigest()[:32]
         self._token: Optional[str] = None
+        self._generation = 0  # one up with each login this run: compared, not tokens, which might repeat
+        self._sequence = itertools.count(1)
+        self._proven: Dict[int, int] = {}  # generation -> the highest request number that succeeded with it
+        self._wasted_renewals = 0
         self._login_lock = asyncio.Lock()
         # Past this, a refused token is not renewed and the call not repeated (_OutOfTime instead).
         self.deadline: Optional[float] = None
@@ -307,45 +367,102 @@ class _Session:
     def _time_is_up(self) -> bool:
         return self.deadline is not None and _clock() >= self.deadline
 
-    async def _get_token(self) -> str:
-        if self._token:
-            return self._token
-        async with self._login_lock:
-            if not self._token:
-                cached = await state_manager.get_state(self.integration_id, TOKEN_ACTION_ID, source_id=self.cache_key)
-                issued_at = cached.get("issued_at")
-                fresh = isinstance(issued_at, (int, float)) and 0 <= _now() - issued_at < TOKEN_MAX_AGE_SECONDS
-                self._token = (cached.get("token") if fresh else None) or await self._login()
-        return self._token
+    async def _get_token(self) -> Tuple[str, int]:
+        if not self._token:
+            async with self._login_lock:
+                if not self._token:
+                    cached = await _saved_state(self.integration_id, TOKEN_ACTION_ID, self.cache_key)
+                    issued_at = cached.get("issued_at")
+                    fresh = _is_time(issued_at) and 0 <= _now() - issued_at < TOKEN_MAX_AGE_SECONDS
+                    token = cached.get("token")
+                    token = token.strip() if isinstance(token, str) else None  # sent in a header as it is
+                    self._token = (token if fresh else None) or await self._login()
+        return self._token, self._generation
 
     async def _login(self) -> str:
         token = await _with_retries(client.login, self.credentials.endpoint, self.credentials.username,
-                                    self.credentials.password, http=self.http)
-        await state_manager.set_state(self.integration_id, TOKEN_ACTION_ID, {"token": token, "issued_at": _now()},
-                                      source_id=self.cache_key)
+                                    self.credentials.password.get_secret_value(), http=self.http)
+        try:
+            await state_manager.set_state(self.integration_id, TOKEN_ACTION_ID,
+                                          {"token": token, "issued_at": _now()}, source_id=self.cache_key)
+        except Exception:
+            # Only a cache: this run has its token, and the next run logs in again.
+            logger.exception("Could not keep the Gestfrota access token for later runs (integration %s)",
+                             self.integration_id)
         return token
 
-    async def _renew(self, refused: str) -> str:
+    async def _renew(self, refused: int) -> Tuple[Optional[str], int, bool]:
+        """A token to use in place of generation `refused`: (token, its generation, whether this call logged in
+        for it). The current one if another call has renewed it since; else a new login's, unless the wasted
+        renewals are spent: then (None, refused, False). One login however many calls ask at once."""
         async with self._login_lock:
-            if self._token == refused:  # not already renewed by a call running alongside
-                self._token = await self._login()
-        return self._token
+            if self._generation != refused:
+                return self._token, self._generation, False
+            if self._wasted_renewals >= WASTED_RENEWALS_PER_RUN:
+                return None, refused, False
+            self._token = await self._login()
+            self._generation += 1
+            return self._token, self._generation, True
+
+    async def _send(self, func, token: str, generation: int, args, kwargs):
+        """One request, with its retries. Each attempt is numbered when sent: a retry may go out long after the
+        first attempt, and the attempt that got the answer is the one to compare. A success is proof its token
+        worked then."""
+        numbers = []
+
+        async def attempt(*attempt_args, **attempt_kwargs):
+            numbers.append(next(self._sequence))
+            return await func(*attempt_args, **attempt_kwargs)
+
+        try:
+            result = await _with_retries(attempt, self.credentials.endpoint, token, *args, **kwargs)
+        except GestfrotaTokenExpired as e:
+            e.number = numbers[-1]
+            raise
+        self._proven[generation] = max(self._proven.get(generation, 0), numbers[-1])
+        return result
+
+    def _works_since(self, generation: int, number: int) -> bool:
+        """Whether a request sent after request `number`, with the same token, succeeded."""
+        return self._proven.get(generation, 0) > number
 
     async def call(self, func, *args, **kwargs):
+        """Call `func` with the token. On HTTP 401:
+
+        1. Another call has renewed the token since: repeat with the new one, once. No login.
+        2. A request sent after this one, with the same token, succeeded: the token works, so it's this request
+           Gestfrota refuses. It fails (_Unauthorized), with no login.
+        3. Otherwise the token is in doubt: log in again (one login for every call asking at once) and repeat,
+           once. Not when WASTED_RENEWALS_PER_RUN is spent: then this request fails.
+        4. A 401 on the repeat: this request fails. A login it made that didn't help counts as wasted.
+
+        A 401 is never more than this request failing: it doesn't end the run, and isn't reported as Gestfrota
+        refusing access, as nothing Gestfrota says supports that.
+        """
         kwargs.setdefault("http", self.http)
-        token = await self._get_token()
+        token, generation = await self._get_token()
         try:
-            return await _with_retries(func, self.credentials.endpoint, token, *args, **kwargs)
-        except GestfrotaTokenExpired:
-            if self._time_is_up():
-                raise _OutOfTime() from None
-            token = await self._renew(token)
+            return await self._send(func, token, generation, args, kwargs)
+        except GestfrotaTokenExpired as e:
+            refused = e
+        if self._time_is_up():
+            raise _OutOfTime() from None
+        if self._generation == generation and self._works_since(generation, refused.number):
+            raise _Unauthorized(refused.what, "although the access token works") from refused
+        token, generation, logged_in = await self._renew(generation)
+        if token is None:
+            raise _Unauthorized(refused.what, f"and no new login was tried: {WASTED_RENEWALS_PER_RUN} this run "
+                                              "didn't help", login_works=False) from refused
         if self._time_is_up():
             raise _OutOfTime()
         try:
-            return await _with_retries(func, self.credentials.endpoint, token, *args, **kwargs)
+            return await self._send(func, token, generation, args, kwargs)
         except GestfrotaTokenExpired as e:
-            raise GestfrotaAuthError(status_code=e.status_code, reason="a new access token was refused too") from e
+            if self._works_since(generation, e.number):
+                raise _Unauthorized(e.what, "although the access token works") from e
+            if logged_in:
+                self._wasted_renewals += 1
+            raise _Unauthorized(e.what, "even with a new access token") from e
 
 
 # Fields of a vehicle's record that v1 left out of its observations.
@@ -399,9 +516,19 @@ def _reported_source_id(problem: str, vehicle: Vehicle) -> str:
     return f"{REPORTED_SOURCE_ID}:{problem}:{vehicle.id}"
 
 
-def _cursor(state: dict) -> Optional[int]:
+async def _saved_state(integration_id: str, action_id: str, source_id: str) -> dict:
+    """A saved state; {} if what's saved isn't an object: older or damaged state may hold anything."""
+    value = await state_manager.get_state(integration_id, action_id, source_id=source_id)
+    return value if isinstance(value, dict) else {}
+
+
+def _cursor(state: dict, till_ms: int) -> Optional[int]:
+    """The vehicle's cursor, at most `till_ms`; None if it's unusable: not a time, or so far past now that it's
+    damaged (see CURSOR_CLOCK_TOLERANCE_MS), as trusting it would read nothing until that time came."""
     cursor = state.get("cursor")
-    return cursor if isinstance(cursor, int) and not isinstance(cursor, bool) else None
+    if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor > till_ms + CURSOR_CLOCK_TOLERANCE_MS:
+        return None
+    return min(cursor, till_ms)
 
 
 def _is_time(value) -> bool:
@@ -444,7 +571,7 @@ class _ObservationsPuller:
         self.sent = 0
         self.rejected = 0  # observations Gundi rejected one by one, skipped as bad data
         self.split_requests_left = GUNDI_SPLIT_REQUESTS_PER_RUN
-        self.dropped = {ZERO_POSITION: 0, OUT_OF_RANGE: 0, AT_OR_BEFORE_CURSOR: 0, DUPLICATE: 0}
+        self.dropped = {ZERO_POSITION: 0, OUT_OF_RANGE: 0, AT_OR_BEFORE_CURSOR: 0, DUPLICATE: 0, IN_THE_FUTURE: 0}
         self.unreadable = 0  # track intervals or points that could not be read
         self.unreadable_by_vehicle: Dict[str, int] = {}
         self.unreadable_sample: Optional[str] = None
@@ -455,7 +582,8 @@ class _ObservationsPuller:
         self.no_imei: set = set()  # Gestfrota ids of vehicles skipped for having no IMEI
         self.causes: Dict[str, Tuple[str, Optional[int]]] = {}  # Gestfrota id -> (where it failed, status)
         self.timed_out: set = set()  # those cut off by the run's time, pulled first next run
-        self.in_flight: set = set()  # batches being sent to Gundi (see _send)
+        # Batches sent to Gundi whose outcome no worker has taken (see _send), and their vehicles.
+        self.in_flight: Dict[asyncio.Future, Vehicle] = {}
 
     def _time_is_up(self) -> bool:
         return _clock() >= self.deadline
@@ -532,9 +660,18 @@ class _ObservationsPuller:
         """
         for batch in _batches(points):
             task = asyncio.ensure_future(self._send_batch(vehicle, batch, state, till_ms))
-            self.in_flight.add(task)
-            task.add_done_callback(self.in_flight.discard)
-            if not await asyncio.shield(task):
+            # Kept until this worker has the outcome, not just until the task ends: a batch ending while its
+            # cancelled worker unwinds is still in the set when run() looks, so a held batch is recorded.
+            self.in_flight[task] = vehicle
+            try:
+                sent = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                raise  # the worker is cancelled, the batch carries on: run() takes its outcome
+            except BaseException:
+                self.in_flight.pop(task, None)
+                raise
+            self.in_flight.pop(task, None)
+            if not sent:
                 return False
         return True
 
@@ -548,6 +685,16 @@ class _ObservationsPuller:
         except _SendTimeUp:
             await self._save_accepted_part(vehicle, batch, progress, state, till_ms)
             return False
+        except asyncio.CancelledError:
+            # The runner's limit (it waits for the run to unwind). What Gundi took before isn't sent again;
+            # shielded and bounded, so neither a second cancel nor a slow Redis holds the runner up.
+            try:
+                await asyncio.shield(asyncio.wait_for(
+                    self._save_accepted_part(vehicle, batch, progress, state, till_ms), REPORT_STATE_TIMEOUT_SECONDS))
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                logger.warning("Could not save vehicle %s's cursor as the run was cancelled (integration %s)",
+                               self.label(vehicle), self.integration_id)
+            raise
         except _BatchRejected as held:
             held.vehicle, held.state = vehicle, state
             if not self._held_long_enough(state):
@@ -561,6 +708,11 @@ class _ObservationsPuller:
             logger.warning("Skipped %s observations of vehicle %s that Gundi has rejected for %s h: %s "
                            "(integration %s)", rejected, self.label(vehicle),
                            SKIP_HELD_BATCH_AFTER_SECONDS // 3600, error, self.integration_id)
+        except Exception:
+            # Any other failure ends the run (Gundi unavailable, say). Gundi may have taken part of the batch
+            # first, in a split send: that part isn't sent again.
+            await self._save_accepted_part(vehicle, batch, progress, state, till_ms)
+            raise
         state.pop("held_since", None)
         if rejected:
             # Gundi took the rest of the batch, so these are bad data; sent again, they'd be rejected again.
@@ -571,6 +723,9 @@ class _ObservationsPuller:
         return True
 
     async def _save_state(self, vehicle: Vehicle, state: dict):
+        """Save a vehicle's state; a failure is logged, not raised. One vehicle's bookkeeping must not end the
+        run for every vehicle: a cursor not saved only means its points are sent again next run, and should
+        Redis be down, reading the next vehicle's state fails the run all the same."""
         try:
             await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, state,
                                           source_id=_vehicle_state_id(vehicle))
@@ -583,8 +738,7 @@ class _ObservationsPuller:
         # Never past the end of the window read: a point dated in the future would otherwise push the next
         # window past now, and nothing would be read until that time came.
         state["cursor"] = min(timestamp_ms, till_ms)
-        await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, state,
-                                      source_id=_vehicle_state_id(vehicle))
+        await self._save_state(vehicle, state)
 
     async def _save_accepted_part(self, vehicle: Vehicle, batch: List[Point], progress: "_Progress", state: dict,
                                   till_ms: int) -> bool:
@@ -618,12 +772,14 @@ class _ObservationsPuller:
 
     # Reading
 
-    def _new_points(self, vehicle: Vehicle, points: List[Point], cursor: Optional[int]) -> List[Point]:
-        """The points to send, oldest first: not sent before, not repeated, with a usable position."""
+    def _new_points(self, vehicle: Vehicle, points: List[Point], cursor: Optional[int], till_ms: int) -> List[Point]:
+        """The points to send, oldest first: not sent before, not repeated, not yet due, with a usable position."""
         new, seen = [], set()
         for point in points:
             if cursor is not None and point.timestamp_ms <= cursor:
                 reason = AT_OR_BEFORE_CURSOR
+            elif point.timestamp_ms > till_ms:
+                reason = IN_THE_FUTURE
             elif (point.timestamp_ms, point.latitude, point.longitude) in seen:
                 reason = DUPLICATE
             else:
@@ -648,10 +804,15 @@ class _ObservationsPuller:
         if self._time_is_up():
             self.timed_out.add(vehicle.id)
             return
-        state = await state_manager.get_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID,
-                                              source_id=_vehicle_state_id(vehicle))
-        cursor = _cursor(state)
+        state = await _saved_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, _vehicle_state_id(vehicle))
         till_ms = int(_now() * 1000)
+        cursor = _cursor(state, till_ms)
+        if cursor is None and state.get("cursor") is not None:
+            # Read again from the lookback: points sent twice are dropped downstream, points skipped are lost.
+            # Cleared from the state, so this is logged once rather than every run.
+            logger.warning("Ignored vehicle %s's saved cursor %r: it isn't a time up to now (integration %s)",
+                           self.label(vehicle), state.pop("cursor"), self.integration_id)
+            await self._save_state(vehicle, state)
         oldest_ms = till_ms - self.config.initial_lookback_days * MS_PER_DAY
         # From the newest point sent, so points a vehicle uploads late are still read; never further back
         # than the lookback, so a vehicle silent for weeks doesn't ask for weeks of track.
@@ -664,9 +825,13 @@ class _ObservationsPuller:
                 self.unreadable_sample = track.sample
                 logger.warning("Could not read %s track items of vehicle %s (integration %s)", track.unreadable,
                                self.label(vehicle), self.integration_id)
-            points = self._new_points(vehicle, track.points, cursor)
+            points = self._new_points(vehicle, track.points, cursor, till_ms)
             if not await self._send(vehicle, points, state, till_ms):
                 self.timed_out.add(vehicle.id)  # the next run carries on from the saved cursor
+                # Read, and what was sent accepted: no longer failing, unless a batch is held. Gundi hasn't
+                # answered for it again, and its failures count towards the daily report.
+                if "held_since" not in state:
+                    await self._clear_failures(vehicle, state, ("failures", "failing_since", "last_error"))
                 return
         except _OutOfTime:
             self.timed_out.add(vehicle.id)
@@ -677,15 +842,24 @@ class _ObservationsPuller:
         except GestfrotaError as e:
             if _is_systemic(e):
                 raise
-            refused = isinstance(e, (GestfrotaForbidden, GestfrotaNotFound))
-            await self._failed(vehicle, state, str(e), getattr(e, "status_code", None),
-                               REFUSED_BY_GESTFROTA if refused else FROM_GESTFROTA)
+            if isinstance(e, _Unauthorized):
+                # Only a 401 with evidence that the login works says anything about the account's access.
+                cause = UNAUTHORIZED if e.login_works else UNAUTHORIZED_UNCONFIRMED
+            elif isinstance(e, (GestfrotaForbidden, GestfrotaNotFound)):
+                cause = REFUSED_BY_GESTFROTA
+            else:
+                cause = FROM_GESTFROTA
+            await self._failed(vehicle, state, str(e), getattr(e, "status_code", None), cause)
             return
-        if state.get("failures"):
-            for key in ("failures", "failing_since", "last_error", "held_since"):
+        await self._clear_failures(vehicle, state, ("failures", "failing_since", "last_error", "held_since"))
+
+    async def _clear_failures(self, vehicle: Vehicle, state: dict, keys: Tuple[str, ...]):
+        """Forget a vehicle's past failures once it has been read, so an old count doesn't make the next
+        failure look like a streak (see FAILED_RUNS_BEFORE_DAILY_REPORT)."""
+        if any(key in state for key in keys):
+            for key in keys:
                 state.pop(key, None)
-            await state_manager.set_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, state,
-                                          source_id=_vehicle_state_id(vehicle))
+            await self._save_state(vehicle, state)
 
     async def _failed(self, vehicle: Vehicle, state: dict, error: str, status_code: Optional[int], cause: str):
         """Record a vehicle's failure; it's reported at the end of the run (see _report)."""
@@ -873,12 +1047,17 @@ class _ObservationsPuller:
                 await asyncio.gather(*pending, return_exceptions=True)
             # One vehicle's error ended the run: the batches other vehicles were sending finish and save their
             # cursors (their workers no longer wait for them), so Gundi doesn't get them again next run.
-            orphaned = list(self.in_flight)
-            for result in await asyncio.gather(*orphaned, return_exceptions=True):
+            orphaned = list(self.in_flight.items())
+            results = await asyncio.gather(*(task for task, _ in orphaned), return_exceptions=True)
+            for (_, vehicle), result in zip(orphaned, results):
                 # A batch Gundi held after its worker was cancelled: recorded as the worker would have.
                 if isinstance(result, _BatchRejected) and result.vehicle is not None:
                     await self._failed(result.vehicle, result.state, str(result), result.status_code,
                                        REJECTED_BY_GUNDI)
+                elif isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                    # Not the error the run ends with, but worth seeing: Gundi failing too, say.
+                    logger.error("Sending vehicle %s's observations failed as the run was ending (integration %s)",
+                                 self.label(vehicle), self.integration_id, exc_info=result)
             # Every failed worker's error is read, so asyncio doesn't report the others as never retrieved.
             errors = [task.exception() for task in done if not task.cancelled() and task.exception()]
             # Reported even when the run then fails, as those vehicles were skipped all the same.
@@ -926,6 +1105,11 @@ class _ObservationsPuller:
             raise IntegrationAuthError(
                 f"Gestfrota refuses the track of every vehicle this run reached ({counted}): check the account's "
                 "access in Gestfrota.", status_code=status_codes[0] if len(status_codes) == 1 else None)
+        if UNAUTHORIZED in kinds and kinds <= {UNAUTHORIZED, UNAUTHORIZED_UNCONFIRMED}:
+            # Every vehicle got 401, some with a token from a login that had just been accepted.
+            raise IntegrationAuthError(
+                f"Gestfrota answers HTTP 401 for every vehicle this run reached ({counted}), although it accepts "
+                "the login: check the account's API access in Gestfrota.", status_code=401)
         if kinds == {REJECTED_BY_GUNDI}:
             raise IntegrationError(f"Gundi rejected the observations of every vehicle this run reached ({counted}); "
                                    "see the warnings above.")
@@ -964,17 +1148,17 @@ async def _pull_with(session: _Session, integration_id: str, config: PullObserva
     try:
         try:
             vehicles = await session.call(client.get_vehicles)
-        except GestfrotaForbidden as e:
-            # v1 logged this and reported success; v2 fails visibly (plan.md section 2).
+        except (GestfrotaForbidden, _Unauthorized) as e:
+            # v1 logged this and reported success; v2 fails visibly (plan.md section 2). A 401 here came after
+            # a new login (the list is the run's first request), so the login works and the list is refused.
             raise IntegrationAuthError(
-                "The Gestfrota account may not list its vehicles (HTTP 403): check the account's access in "
-                "Gestfrota.", status_code=e.status_code) from e
+                f"The Gestfrota account may not list its vehicles (HTTP {e.status_code}): check the account's "
+                "access in Gestfrota.", status_code=e.status_code) from e
         if vehicles.unreadable:
             logger.warning("Skipped %s vehicle records without an id (integration %s)", vehicles.unreadable,
                            integration_id)
         puller.shared_names = _shared_names(list(vehicles))
-        resume = (await state_manager.get_state(integration_id, PULL_OBSERVATIONS_ACTION_ID,
-                                                source_id=RESUME_SOURCE_ID)).get("vehicle")
+        resume = (await _saved_state(integration_id, PULL_OBSERVATIONS_ACTION_ID, RESUME_SOURCE_ID)).get("vehicle")
         # From here, not for the vehicle list: past the deadline, a vehicle's call ends rather than the run.
         session.deadline = deadline
         result = await puller.run(_in_resume_order(list(vehicles), resume))
