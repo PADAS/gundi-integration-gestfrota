@@ -81,6 +81,16 @@ def test_the_connection_url_is_trimmed():
     assert handlers._get_credentials(make_integration(auth_data=auth(f"  {ENDPOINT}\n"))).endpoint == ENDPOINT
 
 
+def test_the_connection_url_is_masked_in_failure_events():
+    """The runner attaches the saved settings to every failure event; a password typed into the URL must not go out."""
+    from app.services.redaction import redact_config_data
+    data = {**AUTH, "endpoint": "https://bob:s3cretPW@app.gestfrota.co.mz/api/"}
+    config_data = {"configurations": [{"action": {"value": "auth"}, "data": data}]}
+    redacted = redact_config_data(config_data, action_id="pull_observations",
+                                  config_models={"auth": AuthenticateConfig})
+    assert "s3cretPW" not in str(redacted) and "s3cret" not in str(redacted)
+
+
 def test_the_connections_base_url_is_not_used():
     integration = make_integration(base_url="https://elsewhere.example.test/api/")
     assert handlers._get_credentials(integration).endpoint == ENDPOINT

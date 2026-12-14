@@ -19,6 +19,9 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
             f"The Gestfrota API address. Leave it as {DEFAULT_ENDPOINT} unless Gestfrota gave the account "
             "another one."
         ),
+        # Masked in activity events (the template's redaction reads writeOnly; the portal form is unchanged): a
+        # user name or password typed into the address would otherwise go out in clear with every failure event.
+        writeOnly=True,
     )
     username: str = Field(
         ...,
