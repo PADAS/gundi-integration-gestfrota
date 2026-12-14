@@ -958,6 +958,7 @@ async def test_a_lone_point_gundi_keeps_rejecting_is_skipped_after_a_day(api, st
     await pull(integration)
     assert "cursor" not in state.vehicle(integration, 1)
     assert state.vehicle(integration, 1)["held_since"] == NOW
+    assert state.vehicle(integration, 1)["held_through"] == NOW_MS - MINUTE
 
     # Held for under a day: sent again each run, the cursor still before it.
     api.now += 12 * 3600
@@ -971,6 +972,163 @@ async def test_a_lone_point_gundi_keeps_rejecting_is_skipped_after_a_day(api, st
     assert result["observations_rejected"] == 1 and result["observations_sent"] == 1
     assert state.vehicle(integration, 1)["cursor"] == NOW_MS + 24 * 3600 * 1000 - MINUTE
     assert "held_since" not in state.vehicle(integration, 1)
+
+
+DAY_MS = 24 * 3600 * 1000
+
+
+async def hold_a_lone_point_for_a_day(api, state, sent, integration, mocker, refuse_fresh=False):
+    """Vehicle 1's lone point is held, then a day later it comes back with a fresh point, and the split budget
+    is spent, so Gundi's refusal can't be narrowed down (gundi-integration-gestfrota#1, review)."""
+    api.add_vehicle(1)
+    api.add_vehicle(2)  # healthy, so the run itself doesn't fail
+    api.add_point(1, NOW_MS - MINUTE)
+    bad = {iso(NOW_MS - MINUTE)} | ({iso(NOW_MS + DAY_MS - MINUTE)} if refuse_fresh else set())
+
+    async def gundi(observations, **kwargs):
+        if any(o["recorded_at"] in bad for o in observations):
+            raise gundi_error(422)
+        return {}
+
+    sent.side_effect = gundi
+    await pull(integration)
+    assert state.vehicle(integration, 1)["held_since"] == NOW
+
+    api.now += 24 * 3600
+    api.add_point(1, NOW_MS + DAY_MS - MINUTE)
+    mocker.patch.object(handlers, "GUNDI_SPLIT_REQUESTS_PER_RUN", 0)
+    return await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_an_expired_hold_skips_only_the_held_points_not_fresh_ones_sent_with_them(
+        api, state, sent, warnings, integration, mocker):
+    result = await hold_a_lone_point_for_a_day(api, state, sent, integration, mocker)
+    # The held point is skipped; the fresh one, never held, is sent in the same run.
+    assert result["observations_rejected"] == 1 and result["observations_sent"] == 1
+    saved = state.vehicle(integration, 1)
+    assert saved["cursor"] == NOW_MS + DAY_MS - MINUTE
+    assert "held_since" not in saved and "held_through" not in saved
+    assert iso(NOW_MS + DAY_MS - MINUTE) in [o["recorded_at"] for call in sent.call_args_list
+                                             for o in call.kwargs["observations"]]
+
+
+@pytest.mark.asyncio
+async def test_fresh_points_refused_after_an_expired_hold_get_their_own_hold(
+        api, state, sent, warnings, integration, mocker):
+    result = await hold_a_lone_point_for_a_day(api, state, sent, integration, mocker, refuse_fresh=True)
+    # Only the held point is skipped. The fresh one isn't counted as rejected or passed by the cursor: it is
+    # held from now, for its own 24 h.
+    assert result["observations_rejected"] == 1
+    saved = state.vehicle(integration, 1)
+    assert saved["cursor"] == NOW_MS - MINUTE
+    assert saved["held_since"] == NOW + 24 * 3600 and saved["held_through"] == NOW_MS + DAY_MS - MINUTE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", ["2026-12-01", None, True])
+async def test_an_expired_hold_without_a_usable_held_through_skips_the_whole_batch(
+        api, state, sent, warnings, integration, mocker, damaged):
+    """No record of where the held points end: the batch is taken as held, so the vehicle can't stay stuck."""
+    api.add_vehicle(1)
+    api.add_vehicle(2)
+    api.add_point(1, NOW_MS - 2 * MINUTE)
+    api.add_point(1, NOW_MS - MINUTE)
+    await state.set_state(str(integration.id), "pull_observations",
+                          {"held_since": NOW - 24 * 3600, "held_through": damaged}, source_id="vehicle:1")
+
+    async def gundi(observations, **kwargs):
+        if observations[0]["source"] == "356000000000001":
+            raise gundi_error(422)
+        return {}
+
+    sent.side_effect = gundi
+    mocker.patch.object(handlers, "GUNDI_SPLIT_REQUESTS_PER_RUN", 0)
+    result = await pull(integration)
+    assert result["observations_rejected"] == 2
+    saved = state.vehicle(integration, 1)
+    assert saved["cursor"] == NOW_MS - MINUTE and "held_since" not in saved and "held_through" not in saved
+
+
+async def expire_a_hold(api, state, sent, integration, mocker, held_through, refused, points, split_budget=2):
+    """Vehicle 1 held for a day through `held_through`, its points sent as one batch in one request (split in
+    halves while the budget lasts), Gundi refusing any request holding a point at a time in `refused`."""
+    api.add_vehicle(1)
+    api.add_vehicle(2)  # healthy, so the run itself doesn't fail
+    for ms, lat in points:
+        api.add_point(1, ms, lat=lat)
+    await state.set_state(str(integration.id), "pull_observations",
+                          {"held_since": NOW - 24 * 3600, "held_through": held_through}, source_id="vehicle:1")
+    refused_times = {iso(ms) for ms in refused}
+
+    async def gundi(observations, **kwargs):
+        if observations[0]["source"] == "356000000000001" and any(
+                o["recorded_at"] in refused_times for o in observations):
+            raise gundi_error(422)
+        return {}
+
+    sent.side_effect = gundi
+    one_batch(mocker, size=len(points))
+    mocker.patch.object(handlers, "GUNDI_SPLIT_REQUESTS_PER_RUN", split_budget)
+    return await pull(integration)
+
+
+A, B, C, D = (NOW_MS - minutes * MINUTE for minutes in (4, 3, 2, 1))
+# a, b1 and b2 (sharing a time), c: Gundi takes [a, b1] and refuses [b2, c], with no budget left to split it.
+SHARED = [(A, -25.9), (B, -25.8), (B, -25.7), (C, -25.6)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_through, cursor, sent_count, rejected, held_again", [
+    (A, A, 1, 0, True),   # only a was held: b1 is sent again with b2 (never split from it) and c, and held
+    (B, B, 2, 1, True),   # a and b were held: b2 is skipped; c, never held, is sent again and held alone
+    (C, C, 2, 2, False),  # everything was held: b2 and c are skipped
+])
+async def test_an_expired_hold_keeps_what_gundi_took_and_skips_only_the_held_points(
+        api, state, sent, warnings, integration, mocker, held_through, cursor, sent_count, rejected, held_again):
+    result = await expire_a_hold(api, state, sent, integration, mocker, held_through, refused=[C], points=SHARED)
+    assert result["observations_sent"] == sent_count and result["observations_rejected"] == rejected
+    saved = state.vehicle(integration, 1)
+    assert saved["cursor"] == cursor
+    if held_again:
+        assert saved["held_since"] == NOW and saved["held_through"] == C
+    else:
+        assert "held_since" not in saved and "held_through" not in saved
+
+
+@pytest.mark.asyncio
+async def test_an_expired_hold_keeps_fresh_points_gundi_accepted_past_the_held_ones(
+        api, state, sent, warnings, integration, mocker):
+    points = [(A, -25.9), (B, -25.8), (C, -25.7), (D, -25.6)]
+    result = await expire_a_hold(api, state, sent, integration, mocker, held_through=A, refused=[C, D],
+                                 points=points)
+    # Gundi took a and b before refusing [c, d]: b isn't sent again, and c and d are held in turn.
+    assert result["observations_sent"] == 2 and result["observations_rejected"] == 0
+    saved = state.vehicle(integration, 1)
+    assert saved["cursor"] == B and saved["held_since"] == NOW and saved["held_through"] == D
+
+
+@pytest.mark.asyncio
+async def test_fresh_points_refused_one_by_one_after_an_expired_hold_are_held_not_skipped(
+        api, state, sent, warnings, integration, mocker):
+    """Refused throughout, even one by one, may be Gundi's fault: the fresh points get their own hold."""
+    points = [(A, -25.9), (B, -25.8), (C, -25.7)]
+    result = await expire_a_hold(api, state, sent, integration, mocker, held_through=A, refused=[A, B, C],
+                                 points=points, split_budget=50)
+    assert result["observations_sent"] == 0 and result["observations_rejected"] == 1
+    saved = state.vehicle(integration, 1)
+    assert saved["cursor"] == A and saved["held_since"] == NOW and saved["held_through"] == C
+
+
+@pytest.mark.asyncio
+async def test_a_hold_is_forgotten_once_the_vehicle_is_read_with_nothing_held(api, state, sent, warnings,
+                                                                              integration):
+    api.add_vehicle(1)
+    await state.set_state(str(integration.id), "pull_observations",
+                          {"held_since": NOW - 3600, "held_through": A, "cursor": A}, source_id="vehicle:1")
+    await pull(integration)
+    saved = state.vehicle(integration, 1)
+    assert "held_since" not in saved and "held_through" not in saved
 
 
 @pytest.mark.asyncio

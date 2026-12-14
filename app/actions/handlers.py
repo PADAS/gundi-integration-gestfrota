@@ -127,7 +127,10 @@ UNREACHABLE = (httpx.ConnectError, httpx.ConnectTimeout)
 #     spent): that may be Gundi's fault rather than the data's, and the good can't be told from the bad.
 #     The batch is held: the vehicle fails for the run and its cursor stays before the batch, so it is
 #     sent again next run. A batch held for SKIP_HELD_BATCH_AFTER_SECONDS is skipped, so one bad point
-#     (a vehicle's newest, say, alone in its batch) can't stop the vehicle for good.
+#     (a vehicle's newest, say, alone in its batch) can't stop the vehicle for good. Only the points that
+#     were held are skipped (up to `held_through`, the held batch's last time): points that arrived since
+#     and are sent with them get their own chance, and their own hold if refused. A point uploaded late
+#     with a time inside the held range is skipped with it: a time is all the cursor can tell apart.
 # Any other Gundi failure is the same for every vehicle, so it ends the run.
 GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
 GUNDI_SPLIT_REQUESTS_PER_RUN = 50
@@ -684,6 +687,7 @@ class _ObservationsPuller:
     async def _send_batch(self, vehicle: Vehicle, batch: List[Point], state: dict, till_ms: int) -> bool:
         observations = [_observation(vehicle, point, self.config.subject_type) for point in batch]
         progress = _Progress()
+        expired: Optional[_BatchRejected] = None  # a hold past its 24 h, handled outside the except below
         try:
             rejected, error = await self._post(observations, progress)
             if rejected == len(observations):
@@ -706,20 +710,21 @@ class _ObservationsPuller:
             if not self._held_long_enough(state):
                 if not _is_time(state.get("held_since")):
                     state["held_since"] = _now()
+                    state["held_through"] = batch[-1].timestamp_ms
                 # What Gundi took before the batch was held isn't sent again: only the rest is held.
                 if not await self._save_accepted_part(vehicle, batch, progress, state, till_ms):
                     await self._save_state(vehicle, state)  # held_since, even when the run then ends
                 raise
-            rejected, error = len(observations) - progress.accepted, held.error
-            logger.warning("Skipped %s observations of vehicle %s that Gundi has rejected for %s h: %s "
-                           "(integration %s)", rejected, self.label(vehicle),
-                           SKIP_HELD_BATCH_AFTER_SECONDS // 3600, error, self.integration_id)
+            expired = held
         except Exception:
             # Any other failure ends the run (Gundi unavailable, say). Gundi may have taken part of the batch
             # first, in a split send: that part isn't sent again.
             await self._save_accepted_part(vehicle, batch, progress, state, till_ms)
             raise
+        if expired is not None:
+            return await self._skip_held_part(vehicle, batch, progress, state, till_ms, expired.error)
         state.pop("held_since", None)
+        state.pop("held_through", None)
         if rejected:
             # Gundi took the rest of the batch, so these are bad data; sent again, they'd be rejected again.
             self.rejected += rejected
@@ -769,6 +774,49 @@ class _ObservationsPuller:
             return False
         self.rejected += rejected_kept
         await self._save_cursor(vehicle, state, batch[kept - 1].timestamp_ms, till_ms)
+        return True
+
+    async def _skip_held_part(self, vehicle: Vehicle, batch: List[Point], progress: "_Progress", state: dict,
+                              till_ms: int, error: Optional[Exception]) -> bool:
+        """A batch held for SKIP_HELD_BATCH_AFTER_SECONDS: skip the points that were held, and send the rest.
+
+        The held points are those up to `held_through`, the last time of the batch first held. Points after it
+        arrived since: they were never held, so they are sent again (this run, as a batch of their own), and
+        are held in turn if Gundi refuses them. Without `held_through` (a damaged state) the whole batch is
+        taken as held. Requests go out in time order, so Gundi has answered a leading part of the batch; any
+        of it that Gundi accepted is kept, as in _save_accepted_part.
+        """
+        held_through = state.get("held_through")
+        if not isinstance(held_through, int) or isinstance(held_through, bool):
+            held_through = batch[-1].timestamp_ms
+        cut = next((i for i, point in enumerate(batch) if point.timestamp_ms > held_through), len(batch))
+        answered = kept = progress.answered
+        if 0 < answered < len(batch) and batch[answered].timestamp_ms == batch[answered - 1].timestamp_ms:
+            shared = batch[answered].timestamp_ms
+            kept = next(i for i, point in enumerate(batch) if point.timestamp_ms == shared)
+        # The points before `end` are not sent again. Past the held points only as far as Gundi has answered,
+        # and only if it accepted some of that part: then its refusals there are bad data. Refused throughout,
+        # it may be Gundi's fault, so those points are sent again, and held in turn.
+        end = cut
+        if kept > cut and any(position not in progress.rejected_at for position in range(cut, kept)):
+            end = kept
+        accepted_kept = sum(1 for position in range(min(end, answered)) if position not in progress.rejected_at)
+        self.sent -= progress.accepted - accepted_kept  # sent again below, and counted then
+        skipped = end - accepted_kept
+        self.rejected += skipped
+        state.pop("held_since", None)
+        state.pop("held_through", None)
+        if skipped:
+            logger.warning("Skipped %s observations of vehicle %s that Gundi has rejected for %s h: %s "
+                           "(integration %s)", skipped, self.label(vehicle),
+                           SKIP_HELD_BATCH_AFTER_SECONDS // 3600, error, self.integration_id)
+        if end:
+            await self._save_cursor(vehicle, state, batch[end - 1].timestamp_ms, till_ms)
+        else:
+            await self._save_state(vehicle, state)
+        if end < len(batch):
+            # Never held, so not past their 24 h: a refusal now starts their own hold.
+            return await self._send_batch(vehicle, batch[end:], state, till_ms)
         return True
 
     @staticmethod
@@ -859,7 +907,8 @@ class _ObservationsPuller:
                 cause = FROM_GESTFROTA
             await self._failed(vehicle, state, str(e), getattr(e, "status_code", None), cause)
             return
-        await self._clear_failures(vehicle, state, ("failures", "failing_since", "last_error", "held_since"))
+        await self._clear_failures(vehicle, state, ("failures", "failing_since", "last_error", "held_since",
+                                                         "held_through"))
 
     async def _clear_failures(self, vehicle: Vehicle, state: dict, keys: Tuple[str, ...]):
         """Forget a vehicle's past failures once it has been read, so an old count doesn't make the next
