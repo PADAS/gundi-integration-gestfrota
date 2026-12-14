@@ -648,14 +648,19 @@ async def test_a_vehicle_that_keeps_failing_moves_to_a_daily_report(api, state, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [403, 404])
-async def test_a_vehicle_whose_track_is_refused_is_reported_daily_at_once(api, state, sent, warnings, integration,
-                                                                       status):
+@pytest.mark.parametrize("status, reason", [
+    (403, "Gestfrota refuses to give its track"),
+    (404, "Gestfrota answers that it doesn't know this vehicle (HTTP 404)"),
+])
+async def test_a_vehicle_whose_track_is_refused_or_unknown_is_reported_daily_at_once(api, state, sent, warnings,
+                                                                                  integration, status, reason):
     api.add_vehicle(1)
     api.add_vehicle(2)
     api.fail(2, status)
     await pull(integration)
     assert titles(warnings) == ["1 vehicle can't be pulled"]
+    [data] = warning_data(warnings, "1 vehicle can't be pulled")
+    assert data["vehicles"][0]["reason"] == reason
     warnings.reset_mock()
     api.now += 600
     await pull(integration)
@@ -1097,13 +1102,22 @@ async def test_a_damaged_held_since_is_replaced(api, state, sent, warnings, inte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [403, 404])
-async def test_every_vehicle_refused_is_an_access_error_not_a_bad_response(api, state, sent, warnings, integration,
-                                                                         status):
+async def test_every_vehicle_refused_is_an_access_error_not_a_bad_response(api, state, sent, warnings, integration):
     api.add_vehicle(1)
-    api.fail(1, status)
+    api.fail(1, 403)
     with pytest.raises(IntegrationAuthError, match="refuses the track of every vehicle"):
         await pull(integration)
+
+
+@pytest.mark.asyncio
+async def test_every_vehicle_unknown_to_gestfrota_is_a_bad_response_not_an_access_error(api, state, sent, warnings,
+                                                                                      integration):
+    api.add_vehicle(1)
+    api.fail(1, 404)
+    with pytest.raises(IntegrationBadResponseError, match="HTTP 404 for the track of every vehicle") as raised:
+        await pull(integration)
+    assert not isinstance(raised.value, IntegrationAuthError)
+    assert raised.value.status_code == 404
 
 
 @pytest.mark.asyncio

@@ -142,9 +142,12 @@ ZERO_POSITION, OUT_OF_RANGE, AT_OR_BEFORE_CURSOR, DUPLICATE, IN_THE_FUTURE = (
 # damaged. A cursor is never saved past the window's end, but runners' clocks may differ a little.
 CURSOR_CLOCK_TOLERANCE_MS = 3600 * 1000
 # Why a vehicle can't be pulled, in the daily report.
-NO_IMEI, REFUSED, KEEPS_FAILING = "no_imei", "refused", "keeps_failing"
+NO_IMEI, REFUSED, NOT_FOUND, KEEPS_FAILING = "no_imei", "refused", "not_found", "keeps_failing"
 # Where a vehicle's failure came from, to name the cause when every vehicle a run reached failed.
 FROM_GESTFROTA, REFUSED_BY_GESTFROTA, REJECTED_BY_GUNDI = "gestfrota", "refused", "gundi"
+# A 404: a vehicle Gestfrota no longer knows (e.g. deleted after the vehicle list was read). Not a refusal: it says
+# nothing about the account's access.
+NOT_FOUND_BY_GESTFROTA = "not_found"
 # A 401 the token doesn't explain (see _Session.call): a failure for this run, never a refusal, as Gestfrota's
 # meaning of it is undocumented (cdip-integrations/gestfrota/design-token-and-401.md).
 UNAUTHORIZED = "unauthorized"
@@ -551,7 +554,7 @@ class _Progress:
 
 class _Problem(NamedTuple):
     vehicle: Vehicle
-    kind: str            # NO_IMEI, REFUSED or KEEPS_FAILING
+    kind: str            # NO_IMEI, REFUSED, NOT_FOUND or KEEPS_FAILING
     error: Optional[str]
     status_code: Optional[int]
     failing_since: Optional[float]
@@ -845,8 +848,10 @@ class _ObservationsPuller:
             if isinstance(e, _Unauthorized):
                 # Only a 401 with evidence that the login works says anything about the account's access.
                 cause = UNAUTHORIZED if e.login_works else UNAUTHORIZED_UNCONFIRMED
-            elif isinstance(e, (GestfrotaForbidden, GestfrotaNotFound)):
+            elif isinstance(e, GestfrotaForbidden):
                 cause = REFUSED_BY_GESTFROTA
+            elif isinstance(e, GestfrotaNotFound):
+                cause = NOT_FOUND_BY_GESTFROTA
             else:
                 cause = FROM_GESTFROTA
             await self._failed(vehicle, state, str(e), getattr(e, "status_code", None), cause)
@@ -867,7 +872,6 @@ class _ObservationsPuller:
                        self.integration_id)
         self.skipped.add(vehicle.id)
         self.causes[vehicle.id] = (cause, status_code)
-        refused = cause == REFUSED_BY_GESTFROTA
         failures = state.get("failures")
         state["failures"] = (failures if isinstance(failures, int) and not isinstance(failures, bool) else 0) + 1
         since = state.get("failing_since")
@@ -879,8 +883,10 @@ class _ObservationsPuller:
         except Exception:
             logger.exception("Could not save vehicle %s's failure count (integration %s)", self.label(vehicle),
                              self.integration_id)
-        if refused:
-            self.problems.append(_Problem(vehicle, REFUSED, error, status_code, state["failing_since"]))
+        if cause in (REFUSED_BY_GESTFROTA, NOT_FOUND_BY_GESTFROTA):
+            # Neither goes away by retrying, so each is reported daily from the first run.
+            kind = REFUSED if cause == REFUSED_BY_GESTFROTA else NOT_FOUND
+            self.problems.append(_Problem(vehicle, kind, error, status_code, state["failing_since"]))
         elif state["failures"] > FAILED_RUNS_BEFORE_DAILY_REPORT:
             self.problems.append(_Problem(vehicle, KEEPS_FAILING, error, status_code, state["failing_since"]))
         else:
@@ -918,6 +924,7 @@ class _ObservationsPuller:
         reasons = {
             NO_IMEI: "no IMEI in Gestfrota, so its positions have no device to go to",
             REFUSED: "Gestfrota refuses to give its track",
+            NOT_FOUND: "Gestfrota answers that it doesn't know this vehicle (HTTP 404)",
             KEEPS_FAILING: f"failed {FAILED_RUNS_BEFORE_DAILY_REPORT} runs or more in a row",
         }
         title = f"{_plural(len(due), 'vehicle')} can't be pulled"
@@ -1105,6 +1112,11 @@ class _ObservationsPuller:
             raise IntegrationAuthError(
                 f"Gestfrota refuses the track of every vehicle this run reached ({counted}): check the account's "
                 "access in Gestfrota.", status_code=status_codes[0] if len(status_codes) == 1 else None)
+        if kinds == {NOT_FOUND_BY_GESTFROTA}:
+            # Not the account's access: Gestfrota listed the vehicles, then answered it doesn't know them.
+            raise IntegrationBadResponseError(
+                f"Gestfrota answers HTTP 404 for the track of every vehicle this run reached ({counted}), although "
+                "it lists them; see the warnings above.", status_code=404)
         if UNAUTHORIZED in kinds and kinds <= {UNAUTHORIZED, UNAUTHORIZED_UNCONFIRMED}:
             # Every vehicle got 401, some with a token from a login that had just been accepted.
             raise IntegrationAuthError(
