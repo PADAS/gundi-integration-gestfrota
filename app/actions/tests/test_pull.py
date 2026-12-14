@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import pydantic
 import pytest
 import respx
 import stamina
@@ -247,6 +248,8 @@ async def test_first_run_sends_a_point_as_v1_shaped_it(api, state, sent, warning
     assert observations(sent) == [{
         "source": "356000000000001",
         "source_name": "Land Cruiser 3",
+        # v1 got its subject type from Gundi v1's device-group settings; v2 sends the connection's, truck by default.
+        "subject_type": "truck",
         "type": "tracking-device",
         "recorded_at": iso(NOW_MS - 10 * MINUTE),
         "location": {"lat": -25.9, "lon": 32.6},
@@ -254,7 +257,6 @@ async def test_first_run_sends_a_point_as_v1_shaped_it(api, state, sent, warning
                        "latitude": "-25.9", "longitude": "32.6", "altitude": "40", "speed": "55",
                        "direction": "180", "satCount": "9"},
     }]
-    assert "subject_type" not in observations(sent)[0]
     assert api.history_requests == [(7, NOW_MS - 4 * DAY, NOW_MS)]
     assert state.vehicle(integration, 7) == {"cursor": NOW_MS - 10 * MINUTE}
     assert result == {"vehicles": 1, "observations_sent": 1, "observations_rejected": 0,
@@ -263,6 +265,45 @@ async def test_first_run_sends_a_point_as_v1_shaped_it(api, state, sent, warning
                       "unreadable_track_items": 0, "vehicles_skipped": 0, "vehicles_left_for_next_run": 0,
                       "vehicle_records_unreadable": 0}
     assert titles(warnings) == []
+
+
+@pytest.mark.asyncio
+async def test_the_configured_subject_type_is_sent(api, state, sent, warnings, integration):
+    api.add_vehicle(7)
+    api.add_vehicle(8)
+    api.add_point(7, NOW_MS - 10 * MINUTE)
+    api.add_point(8, NOW_MS - 9 * MINUTE)
+
+    await pull(integration, subject_type="car")
+
+    assert [o["subject_type"] for o in observations(sent)] == ["car", "car"]
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_a_cleared_subject_type_falls_back_to_truck(value):
+    # The portal saves a cleared field as "", and Gundi drops an empty subject type: new subjects would be rangers.
+    assert PullObservationsConfig(subject_type=value).subject_type == "truck"
+
+
+def test_a_subject_type_is_trimmed_and_lowercased():
+    # EarthRanger matches subtypes exactly and creates unknown ones, so "Truck" would not be a truck.
+    assert PullObservationsConfig(subject_type="  Truck ").subject_type == "truck"
+
+
+def test_a_connection_saved_before_the_field_existed_gets_truck():
+    assert PullObservationsConfig.parse_obj({}).subject_type == "truck"
+
+
+def test_a_subject_type_longer_than_earthranger_allows_is_refused():
+    with pytest.raises(pydantic.ValidationError):
+        PullObservationsConfig(subject_type="x" * 41)
+    assert PullObservationsConfig.schema()["properties"]["subject_type"]["maxLength"] == 40
+
+
+def test_the_subject_type_shows_in_the_portal_form_after_the_lookback():
+    schema = PullObservationsConfig.schema()["properties"]["subject_type"]
+    assert (schema["title"], schema["default"]) == ("Subject type", "truck")
+    assert PullObservationsConfig.ui_schema()["ui:order"] == ["run_on_schedule", "initial_lookback_days", "subject_type"]
 
 
 @pytest.mark.asyncio
