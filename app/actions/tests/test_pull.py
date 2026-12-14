@@ -19,6 +19,7 @@ from gundi_client_v2.errors import GundiAPIError
 
 from app.actions import client, handlers
 from app.actions.configurations import PullObservationsConfig
+from app.services.activity_logger import ephemeral_run
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -841,6 +842,22 @@ async def test_the_lock_is_released_after_a_run(api, state, sent, warnings, inte
     api.add_vehicle(1)
     await pull(integration)
     assert (str(integration.id), "pull_observations", handlers.RUN_LOCK_SOURCE_ID) not in state.values
+
+
+@pytest.mark.asyncio
+async def test_an_ephemeral_run_pulls_although_its_lock_cant_be_taken(api, state, sent, warnings, integration,
+                                                                     mocker):
+    # On the ephemeral path the state manager writes nothing, so set_if_absent answers False.
+    mocker.patch.object(state, "set_if_absent", new_callable=AsyncMock, return_value=False)
+    api.add_vehicle(1)
+    api.add_point(1, NOW_MS - 10 * MINUTE)
+    token = ephemeral_run.set(True)
+    try:
+        result = await pull(integration)
+    finally:
+        ephemeral_run.reset(token)
+    assert "skipped" not in result
+    assert result["observations_sent"] == 1
 
 
 @pytest.mark.asyncio

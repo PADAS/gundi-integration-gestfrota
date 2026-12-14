@@ -20,7 +20,7 @@ from gundi_core.schemas.v2 import Integration
 
 from app import settings
 from app.services.action_scheduler import crontab_schedule
-from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -1175,6 +1175,11 @@ async def action_pull_observations(integration: Integration, action_config: Pull
     credentials = _get_credentials(integration)
     integration_id = str(integration.id)
     locked_at = _clock()
+    if ephemeral_run.get():
+        # Nothing is written on the ephemeral path, so the lock could never be taken (set_if_absent answers
+        # False): run unlocked. An ephemeral run has its own synthetic integration id, so nothing overlaps it.
+        deadline, send_by = _deadlines(locked_at)
+        return await _pull_observations(integration_id, credentials, action_config, deadline, send_by)
     if not await state_manager.set_if_absent(
             integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=RUN_LOCK_SOURCE_ID,
             ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME + RUN_LOCK_TTL_MARGIN_SECONDS):
