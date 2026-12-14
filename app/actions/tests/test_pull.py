@@ -31,7 +31,7 @@ from app.services.errors import (
 
 HOST = "https://gestfrota.example.test"
 ENDPOINT = f"{HOST}/api/"
-AUTH = {"username": "fleet1", "password": "s3cret"}
+AUTH = {"endpoint": ENDPOINT, "username": "fleet1", "password": "s3cret"}
 NOW = 1796990400.0  # 2026-12-11T12:00:00Z
 NOW_MS = int(NOW * 1000)
 MINUTE = 60_000
@@ -206,7 +206,7 @@ def activity(mocker):
 
 @pytest.fixture
 def integration():
-    return SimpleNamespace(id=uuid.uuid4(), base_url=ENDPOINT,
+    return SimpleNamespace(id=uuid.uuid4(), base_url="",
                            configurations=[SimpleNamespace(action=SimpleNamespace(value="auth"), data=AUTH)])
 
 

@@ -190,22 +190,22 @@ class Credentials(NamedTuple):
     password: pydantic.SecretStr  # unwrapped only for the login call, so a repr or traceback shows it masked
 
 
-def _endpoint(integration: Integration) -> str:
-    """The Gestfrota API root: the connection's base URL, as each v1 integration had its own endpoint."""
-    endpoint = (integration.base_url or "").strip()
-    if not endpoint:
-        raise IntegrationConfigurationError(
-            "The connection has no Gestfrota API URL: set its base URL to the API root the account uses.")
+def _endpoint(auth_config: AuthenticateConfig) -> str:
+    """The Gestfrota API root: the Connection URL in the Authentication settings (a default when left blank).
+
+    Not the connection's base URL: the portal shows no field for it for this type.
+    """
+    endpoint = auth_config.endpoint
+    check = "check the Connection URL in the connection's Authentication settings."
     parsed = urlparse(endpoint)
     # The login sends the password as typed, and every request the token, so plain http is refused.
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise IntegrationConfigurationError(
-            "The Gestfrota API URL must be a full URL starting with https://: check the connection's base URL.")
+            f"The Gestfrota API URL must be a full URL starting with https://: {check}")
     if parsed.query or parsed.fragment:
         # Endpoint paths are appended to it, so they would land after the query string.
         raise IntegrationConfigurationError(
-            "The Gestfrota API URL must be the API root, without a ?query or #fragment: check the "
-            "connection's base URL.")
+            f"The Gestfrota API URL must be the API root, without a ?query or #fragment: {check}")
     try:
         port_ok = parsed.port is None or parsed.port > 0  # parsed.port raises on a port that isn't a number
         httpx.URL(endpoint)
@@ -214,12 +214,12 @@ def _endpoint(integration: Integration) -> str:
     if not port_ok or not parsed.hostname or any(char.isspace() for char in parsed.hostname):
         # Otherwise httpx refuses it at the first request, as an error no connection test would explain.
         raise IntegrationConfigurationError(
-            "The Gestfrota API URL has an invalid host or port: check the connection's base URL.")
+            f"The Gestfrota API URL has an invalid host or port: {check}")
     if parsed.username or parsed.password:
         # It would be shown wherever the URL is (the portal, logs); the credentials go in Authentication.
         raise IntegrationConfigurationError(
-            "The Gestfrota API URL must not contain a username or password: set those in the connection's "
-            "Authentication settings.")
+            "The Gestfrota API URL must not contain a username or password: set those in the Username and "
+            "Password fields of the connection's Authentication settings.")
     return endpoint
 
 
@@ -239,7 +239,7 @@ def _get_credentials(integration: Integration, auth_config: Optional[Authenticat
             raise IntegrationConfigurationError(
                 f"The connection's Authentication settings are invalid ({', '.join(fields)}): "
                 "correct them in its Authentication settings.") from None
-    return Credentials(endpoint=_endpoint(integration), username=auth_config.username,
+    return Credentials(endpoint=_endpoint(auth_config), username=auth_config.username,
                        password=auth_config.password)
 
 
@@ -248,7 +248,8 @@ def _as_integration_error(error: GestfrotaError) -> IntegrationError:
     status_code = getattr(error, "status_code", None)
     if _is_bad_url(error):
         return IntegrationConfigurationError(
-            "The Gestfrota API URL can't be used: check the connection's base URL.")
+            "The Gestfrota API URL can't be used: check the Connection URL in the connection's Authentication "
+            "settings.")
     if isinstance(error, GestfrotaAuthError):
         return IntegrationAuthError(str(error), status_code=status_code)
     if isinstance(error, GestfrotaRateLimited):

@@ -6,8 +6,20 @@ from .core import AuthActionConfiguration, ExecutableActionMixin, PullActionConf
 # How far back a vehicle's track is read the first time it is seen, as in Gundi v1.
 DEFAULT_LOOKBACK_DAYS = 4
 
+# Gestfrota's API address, as the Gundi help article for Gestfrota gives it. The portal shows no base URL for this
+# type (gundi-portal's TYPES_WITH_REQUIRED_BASE_URL), so the address is set here, with the credentials.
+DEFAULT_ENDPOINT = "https://app.gestfrota.co.mz/api/"
+
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
+    endpoint: str = Field(
+        DEFAULT_ENDPOINT,
+        title="Connection URL",
+        description=(
+            f"The Gestfrota API address. Leave it as {DEFAULT_ENDPOINT} unless Gestfrota gave the account "
+            "another one."
+        ),
+    )
     username: str = Field(
         ...,
         title="Username",
@@ -21,8 +33,16 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
     )
 
     ui_global_options: GlobalUISchemaOptions = GlobalUISchemaOptions(
-        order=["username", "password"],
+        order=["endpoint", "username", "password"],
     )
+
+    @validator("endpoint", pre=True, always=True)
+    def blank_endpoint_is_the_default(cls, value):
+        # The portal saves a cleared field as "", and settings saved before the field existed have none. Whether
+        # the address can be used is checked when it is, so the connection test can say what's wrong with it.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return DEFAULT_ENDPOINT
+        return value.strip() if isinstance(value, str) else value
 
     @validator("username")
     def username_is_not_blank(cls, value: str) -> str:
